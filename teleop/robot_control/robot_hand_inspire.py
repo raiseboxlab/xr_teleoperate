@@ -3,15 +3,55 @@ from unitree_sdk2py.idl.unitree_go.msg.dds_ import MotorCmds_, MotorStates_     
 from unitree_sdk2py.idl.default import unitree_go_msg_dds__MotorCmd_
 from teleop.robot_control.hand_retargeting import HandRetargeting, HandType
 import numpy as np
+import os
+import sys
 from enum import IntEnum
 import threading
 import time
-from multiprocessing import Process, Array
+from multiprocessing import Process as _MultiprocessingProcess, Array
 from inspire_sdkpy import inspire_dds  # lazy import
 import inspire_sdkpy.inspire_hand_defaut as inspire_hand_default
 
+# macOS: pinocchio + CycloneDDS internal state reliably corrupts after a
+# multiprocessing fork in this codebase — the forked Inspire_Controller_FTP
+# child enters control_process and hangs on the first multiprocessing.Array
+# get_lock() / first DDS publish. The hang is intermittent under
+# multiprocessing.Process (sometimes works, often doesn't, depending on what
+# the parent has set up — e.g. presence of an active vuer Process and a Quest
+# 3 connection makes it worse). Substituting a threading.Thread on macOS so
+# control_process runs in-process is reliable: there is no fork, no DDS/pinocchio
+# state duplication, and no lock-inheritance race. On Linux (the real-robot
+# path) the genuine Process is preserved — Linux fork is fine for this code.
+if sys.platform == "darwin":
+    class Process(threading.Thread):
+        # threading.Thread lacks .exitcode; provide a stub so any caller that
+        # touches it (none in this file today, but defensive) gets a sane value.
+        exitcode = None
+else:
+    Process = _MultiprocessingProcess
+
 import logging_mp
-logger_mp = logging_mp.get_logger(__name__)
+logger_mp = logging_mp.getLogger(__name__)
+
+
+# File-only debug log (separate from logger_mp which prints to TTY).
+# Same sink as mujoco_sim_bridge.py so cross-module logs interleave in
+# $TELEOP_DEBUG_LOG. Open-write-close per call: slow but lock-free and
+# fork-safe. Uniform line format:
+#   tick={N} module={mod} dds_recv={topic} {params}
+#   tick={N} module={mod} dds_send={topic} {params}
+#   tick={N} module={mod} event={name} {data}
+_DBG_PATH = os.environ.get("TELEOP_DEBUG_LOG", "")
+_DBG_LOCK = threading.Lock()
+def _dbg(msg: str) -> None:
+    if not _DBG_PATH:
+        return
+    try:
+        with _DBG_LOCK:
+            with open(_DBG_PATH, "a") as f:
+                f.write(msg.rstrip() + "\n")
+    except Exception:
+        pass
 
 Inspire_Num_Motors = 6
 kTopicInspireDFXCommand = "rt/inspire/cmd"
@@ -255,18 +295,22 @@ class Inspire_Controller_FTP:
         right_cmd_msg.mode = 0b0001 # Mode 1: Angle control
         self.RightHandCmd_publisher.Write(right_cmd_msg)
 
-        # 临时打开前 N 次的 log
-        if not hasattr(self, "_debug_count"):
-            self._debug_count = 0
-        if self._debug_count < 50:
-            logger_mp.info(f"[Inspire_Controller_FTP] Publish cmd L={left_angle_cmd_scaled} R={right_angle_cmd_scaled} ")
-            self._debug_count += 1
+        # 10Hz file-only log (every 10th send = every ~100ms at fps=100).
+        # Replaces the upstream 50-print TTY logger that polluted stdout.
+        # Goes to $TELEOP_DEBUG_LOG.
+        tick = getattr(self, "_tick", 0)
+        if tick % 10 == 0:
+            _dbg(f"tick={tick} module=inspire_ftp dds_send=rt/inspire_hand/ctrl/l angle_set={left_angle_cmd_scaled}")
+            _dbg(f"tick={tick} module=inspire_ftp dds_send=rt/inspire_hand/ctrl/r angle_set={right_angle_cmd_scaled}")
 
 
     def control_process(self, left_hand_array, right_hand_array, left_hand_state_array, right_hand_state_array,
                               dual_hand_data_lock = None, dual_hand_state_array = None, dual_hand_action_array = None):
         logger_mp.info("[Inspire_Controller_FTP] Control process started.")
         self.running = True
+        # Tick counter set in the worker (post-fork / Thread-target) so it is
+        # visible to _send_hand_command which reads it via getattr.
+        self._tick = 0
 
         left_q_target  = np.full(Inspire_Num_Motors, 1.0)
         right_q_target = np.full(Inspire_Num_Motors, 1.0)
@@ -282,13 +326,20 @@ class Inspire_Controller_FTP:
 
                 # Read left and right q_state from shared arrays
                 state_data = np.concatenate((np.array(left_hand_state_array[:]), np.array(right_hand_state_array[:])))
+                t_read = time.time()
 
-                if not np.all(right_hand_data == 0.0) and not np.all(left_hand_data[4] == np.array([-1.13, 0.3, 0.15])): # if hand data has been initialized.
+                guard_pass = (not np.all(right_hand_data == 0.0)) and (not np.all(left_hand_data[4] == np.array([-1.13, 0.3, 0.15])))
+                t_ret_l = t_read
+                t_ret_r = t_read
+                t_norm = t_read
+                if guard_pass: # if hand data has been initialized.
                     ref_left_value = left_hand_data[self.hand_retargeting.left_indices[1,:]] - left_hand_data[self.hand_retargeting.left_indices[0,:]]
                     ref_right_value = right_hand_data[self.hand_retargeting.right_indices[1,:]] - right_hand_data[self.hand_retargeting.right_indices[0,:]]
 
                     left_q_target  = self.hand_retargeting.left_retargeting.retarget(ref_left_value)[self.hand_retargeting.left_dex_retargeting_to_hardware]
+                    t_ret_l = time.time()
                     right_q_target = self.hand_retargeting.right_retargeting.retarget(ref_right_value)[self.hand_retargeting.right_dex_retargeting_to_hardware]
+                    t_ret_r = time.time()
 
                     def normalize(val, min_val, max_val):
                         return np.clip((max_val - val) / (max_val - min_val), 0.0, 1.0)
@@ -303,6 +354,7 @@ class Inspire_Controller_FTP:
                         elif idx == 5:
                             left_q_target[idx]  = normalize(left_q_target[idx], -0.1, 1.3)
                             right_q_target[idx] = normalize(right_q_target[idx], -0.1, 1.3)
+                    t_norm = time.time()
 
                 scaled_left_cmd = [int(np.clip(val * 1000, 0, 1000)) for val in left_q_target]
                 scaled_right_cmd = [int(np.clip(val * 1000, 0, 1000)) for val in right_q_target]
@@ -315,6 +367,27 @@ class Inspire_Controller_FTP:
                         dual_hand_action_array[:] = action_data
 
                 self._send_hand_command(scaled_left_cmd, scaled_right_cmd)
+                t_send = time.time()
+
+                # Loop timing log at 10Hz (every 10th iter = ~100ms at fps=100).
+                # File-only via $TELEOP_DEBUG_LOG.
+                if self._tick % 10 == 0:
+                    nz_l = int(np.count_nonzero(left_hand_data))
+                    nz_r = int(np.count_nonzero(right_hand_data))
+                    l4 = left_hand_data[4]
+                    _dbg(
+                        f"tick={self._tick} module=inspire_ftp event=loop_timing "
+                        f"guard={guard_pass} nz_l={nz_l}/75 nz_r={nz_r}/75 "
+                        f"l4=[{l4[0]:.3f},{l4[1]:.3f},{l4[2]:.3f}] "
+                        f"t_read_ms={(t_read-start_time)*1000:.2f} "
+                        f"t_ret_l_ms={(t_ret_l-t_read)*1000:.2f} "
+                        f"t_ret_r_ms={(t_ret_r-t_ret_l)*1000:.2f} "
+                        f"t_norm_ms={(t_norm-t_ret_r)*1000:.2f} "
+                        f"t_send_ms={(t_send-t_norm)*1000:.2f} "
+                        f"total_ms={(t_send-start_time)*1000:.2f}"
+                    )
+                self._tick += 1
+
                 current_time = time.time()
                 time_elapsed = current_time - start_time
                 sleep_time = max(0, (1 / self.fps) - time_elapsed)

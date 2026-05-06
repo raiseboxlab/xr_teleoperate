@@ -3,8 +3,12 @@ import argparse
 from multiprocessing import Value, Array, Lock
 import threading
 import logging_mp
-logging_mp.basic_config(level=logging_mp.INFO)
-logger_mp = logging_mp.get_logger(__name__)
+# logging_mp 0.2.1 (the version pinned by xr_teleoperate's own requirements)
+# uses camelCase API names matching Python's stdlib `logging` module.
+# Upstream xr_teleop's snake_case calls (`basic_config`, `get_logger`) crash
+# on this env. Renamed to the actual API names.
+logging_mp.basicConfig(level=logging_mp.INFO)
+logger_mp = logging_mp.getLogger(__name__)
 
 import os 
 import sys
